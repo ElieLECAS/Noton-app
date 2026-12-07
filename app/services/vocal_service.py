@@ -408,10 +408,12 @@ class TourVocal:
     -1 est la phrase d'attente. Les mesures du tour se lisent sur ``mesures`` ensuite.
     """
 
-    answer: WikiAnswer
+    answer: Any
     # Résolu à l'exécution (``synthese`` du module) pour rester remplaçable dans les tests.
     synthese_fn: Optional[SyntheseFn] = None
     attente: bool = True
+    # Le mode SAV n'a aucune page à charger : le texte se dit dès qu'il arrive.
+    parle_d_emblee: bool = False
     mesures: Dict[str, Any] = field(default_factory=dict)
 
     async def run(self) -> AsyncIterator[str]:
@@ -422,7 +424,7 @@ class TourVocal:
         phraseur = Phraseur()
         en_attente: List[str] = []
         etat: Dict[str, Any] = {
-            "generation": 0, "pages_ok": False, "index": 0,
+            "generation": 0, "pages_ok": self.parle_d_emblee, "index": 0,
             "premier_son_ms": None, "attente_ms": None, "phrases": 0, "attente_emise": False,
         }
 

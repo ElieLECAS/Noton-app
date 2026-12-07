@@ -22,6 +22,7 @@ from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.user import UserRead
 from app.routers.auth import get_current_user
+from app.services import sav_service
 from app.services.mistral_service import MistralRateLimitError
 from app.services.wiki_chat_service import WikiAnswer, load_history, load_precedent, sse
 from app.services.wiki_service import WikiUnavailable, get_snapshot
@@ -34,9 +35,10 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 class ChatRequest(BaseModel):
     message: str
     conversation_id: int
+    sav: bool = False
 
 
-def _persist_reply(conversation_id: int, answer: WikiAnswer) -> Optional[int]:
+def _persist_reply(conversation_id: int, answer) -> Optional[int]:
     """Persiste la réponse dans une session NEUVE : celle de la requête n'est pas garantie
     vivante quand le flux se termine."""
     if not answer.text:
@@ -49,7 +51,7 @@ def _persist_reply(conversation_id: int, answer: WikiAnswer) -> Optional[int]:
                 content=answer.text,
                 model=answer.model,
                 sources=json.dumps(answer.sources, ensure_ascii=False),
-                metadata_json={"trace": answer.trace, "anomalies": answer.anomalies},
+                metadata_json={"trace": answer.trace, "anomalies": answer.anomalies, **getattr(answer, "extra", {})},
             )
             session.add(reply)
             conversation = session.get(Conversation, conversation_id)
@@ -64,6 +66,36 @@ def _persist_reply(conversation_id: int, answer: WikiAnswer) -> Optional[int]:
         return None
 
 
+def _tour_sav(session: Session, conversation: Conversation, current_user: UserRead, message: str):
+    """Le mode SAV : le même flux SSE, mais l'entretien remplit la fiche (``sav_service``)."""
+    history = load_history(session, conversation.id)
+    etat = sav_service.charger_etat(
+        session, conversation.id, {"username": current_user.username, "email": current_user.email}
+    )
+    session.add(Message(conversation_id=conversation.id, role="user", content=message))
+    conversation.updated_at = datetime.utcnow()
+    session.add(conversation)
+    session.commit()
+    answer = sav_service.SavTurn(
+        question=message, history=history, etat=etat, conversation_id=conversation.id, canal="ecrit",
+    )
+    conversation_id = conversation.id
+
+    async def generate():
+        try:
+            async for event in answer.run():
+                yield event
+            message_id = _persist_reply(conversation_id, answer)
+            yield sse({"done": True, "message_id": message_id, "trace": answer.trace})
+        except MistralRateLimitError as exc:
+            yield sse({"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[sav] tour en échec")
+            yield sse({"error": f"Génération impossible : {exc}"})
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
+
+
 @router.post("/stream")
 async def stream_chat(
     request: ChatRequest,
@@ -76,6 +108,8 @@ async def stream_chat(
     conversation = session.get(Conversation, request.conversation_id)
     if not conversation or conversation.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Conversation non trouvée")
+    if request.sav:
+        return _tour_sav(session, conversation, current_user, message)
     try:
         snapshot = get_snapshot()
     except WikiUnavailable as exc:

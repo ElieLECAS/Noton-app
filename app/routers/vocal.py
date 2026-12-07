@@ -28,7 +28,7 @@ from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.user import UserRead
 from app.routers.auth import get_current_user
-from app.services import vocal_service
+from app.services import sav_service, vocal_service
 from app.services.mistral_service import MistralRateLimitError
 from app.services.vocal_service import AUDIO_MAX_OCTETS, TourVocal, TranscriptionImpossible
 from app.services.wiki_chat_service import WikiAnswer, load_history, load_precedent, sse
@@ -66,6 +66,7 @@ def _persister(conversation_id: int, role: str, content: str, **champs: Any) -> 
 async def tour_vocal(
     request: Request,
     conversation_id: int,
+    sav: bool = False,
     current_user: UserRead = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
@@ -103,9 +104,13 @@ async def tour_vocal(
     precedent = load_precedent(session, conversation.id)
     biais = vocal_service.biais_vocabulaire(snapshot.index)
     conv_id, user_id = conversation.id, current_user.id
+    etat_sav = (
+        sav_service.charger_etat(session, conv_id, {"username": current_user.username, "email": current_user.email})
+        if sav else None
+    )
 
     async def generate():
-        answer: Optional[WikiAnswer] = None
+        answer: Any = None
         tour: Optional[TourVocal] = None
         transcription: Dict[str, Any] = {}
         message_id: Optional[int] = None
@@ -131,17 +136,24 @@ async def tour_vocal(
                 "[vocal] tour — conversation=%s user=%s question=%d car. historique=%d msgs",
                 conv_id, user_id, len(question), len(history),
             )
-            answer = WikiAnswer(
-                question=question,
-                history=history,
-                snapshot=snapshot,
-                model=settings.MODEL_FAST,
-                system_prompt=snapshot.vocal_prompt,
-                cache_key=snapshot.vocal_cache_key,
-                images=False,
-                precedent=precedent,
-            )
-            tour = TourVocal(answer=answer)
+            if sav:
+                answer = sav_service.SavTurn(
+                    question=question, history=history, etat=etat_sav, conversation_id=conv_id, canal="voix",
+                )
+                # Rien à lire dans le wiki : la parole commence dès le premier mot, sans phrase d'attente.
+                tour = TourVocal(answer=answer, attente=False, parle_d_emblee=True)
+            else:
+                answer = WikiAnswer(
+                    question=question,
+                    history=history,
+                    snapshot=snapshot,
+                    model=settings.MODEL_FAST,
+                    system_prompt=snapshot.vocal_prompt,
+                    cache_key=snapshot.vocal_cache_key,
+                    images=False,
+                    precedent=precedent,
+                )
+                tour = TourVocal(answer=answer)
             async for event in tour.run():
                 yield event
         except MistralRateLimitError as exc:
@@ -161,7 +173,7 @@ async def tour_vocal(
                     conv_id, "assistant", answer.text,
                     model=answer.model,
                     sources=json.dumps(answer.sources, ensure_ascii=False),
-                    metadata_json={"trace": trace, "anomalies": answer.anomalies, "vocal": True},
+                    metadata_json={"trace": trace, "anomalies": answer.anomalies, "vocal": True, **getattr(answer, "extra", {})},
                 )
         if answer is not None and answer.text:
             yield sse({"done": True, "message_id": message_id, "trace": trace})

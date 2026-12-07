@@ -145,10 +145,15 @@ table td img:hover {
         <h1 id="conversation-title" class="text-base font-bold text-gray-900 dark:text-white truncate">LIA</h1>
         <p class="text-[11px] text-gray-500 dark:text-gray-400 truncate">Réponses sourcées sur le wiki PROFERM — chaque page citée s'ouvre à droite.</p>
       </div>
+      <button id="sav-toggle" onclick="toggleSav()" class="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-amber-500/30 bg-amber-500/5 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 text-xs font-semibold active:scale-95 transition-all" title="Déclarer un SAV : LIA remplit la fiche avec vous">
+        <i class="ti ti-tool"></i><span class="hidden sm:inline" id="sav-toggle-label">Mode SAV</span>
+      </button>
       <button onclick="openWikiPage('/index.md')" class="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-indigo-500/20 bg-indigo-500/5 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 text-xs font-semibold active:scale-95 transition-all" title="Parcourir le wiki">
         <i class="ti ti-book-2"></i><span class="hidden sm:inline">Sommaire du wiki</span>
       </button>
     </div>
+
+    <div id="sav-panel" data-sav-host class="hidden shrink-0 px-4 sm:px-6 pt-3"></div>
 
     <div id="chat-messages" class="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-4 min-h-0">
       <div id="welcome-state" class="max-w-2xl mx-auto mt-6 sm:mt-14 text-center">
@@ -252,6 +257,7 @@ table td img:hover {
 {% endblock %}
 
 {% block extra_scripts %}
+<script src="/static/sav.js"></script>
 <script>
 /* ============================================================================
    État
@@ -260,6 +266,7 @@ let conversations = [];
 let currentConversationId = null;
 let currentAbort = null;
 let lastUserMessage = null;
+let savMode = false;               // le mode SAV : LIA remplit une fiche avec l'artisan
 const traces = new Map();          // message_id → trace
 let wikiIndex = new Map();         // id → nœud du graphe (titre, type, …)
 const pageCache = new Map();       // id → page complète
@@ -715,6 +722,9 @@ async function selectConversation(id) {
   const messages = await r.json();
   resetMessagesArea(messages.length > 0);
   for (const m of messages) addMessage(m.role, m.content, m.id, m.sources, m.metadata_json);
+  const dernierSav = [...messages].reverse().find((m) => m.metadata_json && m.metadata_json.sav);
+  setSav(!!dernierSav, false);
+  if (dernierSav && dernierSav.metadata_json.fiche) SAV.panneau(document.getElementById("sav-panel"), dernierSav.metadata_json.fiche);
   const host = document.getElementById("chat-messages");
   host.scrollTop = host.scrollHeight;
   messages.filter((m) => m.role === "assistant" && m.id).forEach((m) => fetchAndRenderFeedback(m.id));
@@ -750,7 +760,52 @@ function resetMessagesArea(hasMessages = false) {
   host.innerHTML = "";
   if (!hasMessages) host.appendChild(buildWelcome());
 }
+/* ---- Mode SAV : LIA mène l'entretien et remplit la fiche -------------------------- */
+const SAV_OUVERTURES = [
+  "Bonjour, j'ai une fenêtre de cuisine qui frotte en bas depuis la pose, chez M. Durand à Rouen.",
+  "Vitrage cassé à la livraison sur le chantier Lefèvre, j'ai fait des réserves sur le bordereau.",
+  "Une porte-fenêtre qui laisse passer l'eau en bas quand il pleut fort.",
+  "Le volet roulant motorisé du salon ne répond plus.",
+];
+function setSav(on, annoncer = true) {
+  savMode = on;
+  const btn = document.getElementById("sav-toggle");
+  btn.style.cssText = on ? "background:#f59e0b;color:#fff;border-color:#f59e0b" : "";
+  document.getElementById("sav-toggle-label").textContent = on ? "Mode SAV actif" : "Mode SAV";
+  document.getElementById("sav-panel").classList.toggle("hidden", !on);
+  if (!on || annoncer) document.getElementById("sav-panel").innerHTML = "";
+  document.getElementById("chat-input").placeholder = on ? "Décrivez le problème, ou tout ce que vous savez du chantier…" : "Quelle parclose pour un vitrage de 44 mm ?";
+}
+async function toggleSav() {
+  if (currentAbort) return;
+  if (savMode) { setSav(false); if (!document.querySelector("#chat-messages [data-sav-card], #chat-messages .assistant-message-bubble")) resetMessagesArea(false); return; }
+  setSav(true);
+  await createNewConversation(true);   // une déclaration = une conversation
+}
+function savValider() { if (currentAbort) return; document.getElementById("chat-input").value = "Je valide."; document.getElementById("chat-form").requestSubmit(); }
+function savCorriger() { const i = document.getElementById("chat-input"); i.value = "Je voudrais corriger : "; i.focus(); }
+function buildSavWelcome() {
+  const el = document.createElement("div");
+  el.id = "welcome-state";
+  el.className = "max-w-2xl mx-auto mt-6 sm:mt-14 text-center";
+  el.innerHTML = `
+    <div class="mx-auto w-14 h-14 rounded-2xl bg-gradient-to-tr from-amber-500 to-rose-500 text-white grid place-items-center shadow-lg shadow-amber-500/20 mb-5"><i class="ti ti-tool text-2xl"></i></div>
+    <h2 class="text-2xl font-extrabold text-gray-900 dark:text-white tracking-tight">Déclarer un SAV</h2>
+    <p class="text-sm text-gray-500 dark:text-gray-400 mt-2">Racontez ce qui se passe, comme au téléphone. LIA remplit la fiche avec vous, vous demande ce qui manque, puis vous montre le récapitulatif à valider.</p>
+    <div class="mt-7 grid gap-2 sm:grid-cols-2 text-left" id="sav-starters"></div>`;
+  const host = el.querySelector("#sav-starters");
+  SAV_OUVERTURES.forEach((q) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "text-left px-4 py-3 rounded-2xl glass-card border border-black/5 dark:border-white/5 text-sm text-gray-700 dark:text-gray-200 hover:border-amber-400/60 transition-all";
+    b.innerHTML = `<i class="ti ti-message-question text-amber-500 mr-1.5"></i>${escapeHtml(q)}`;
+    b.onclick = () => { document.getElementById("chat-input").value = q; document.getElementById("chat-form").requestSubmit(); };
+    host.appendChild(b);
+  });
+  return el;
+}
 function buildWelcome() {
+  if (savMode) return buildSavWelcome();
   const tpl = document.getElementById("welcome-template");
   const el = tpl.content.firstElementChild.cloneNode(true);
   const starters = el.querySelector("#starters");
@@ -827,6 +882,9 @@ function addMessage(role, content, messageId = null, sources = null, metadataJso
         ${actionsBarHtml(messageId, content)}
       </div>`;
     renderAssistantContent(div.querySelector(".wiki-doc"), content);
+    if (metadataJson && metadataJson.recap) {
+      div.querySelector(".wiki-doc").insertAdjacentHTML("afterend", SAV.carte(metadataJson.recap, metadataJson.recap.statut !== "validee"));
+    }
   } else {
     div.innerHTML = `<div class="max-w-[85%] lg:max-w-[65%] bg-gradient-to-br from-indigo-500 to-blue-600 text-white rounded-2xl rounded-tr-sm px-4 py-2.5 shadow-md shadow-indigo-500/10">
       <p class="whitespace-pre-wrap text-sm leading-relaxed">${escapeHtml(content)}</p></div>`;
@@ -865,7 +923,7 @@ async function submitChat(message) {
   const renderStage = (label) => {
     contentEl.innerHTML = `<div class="flex items-center gap-3 py-1"><div class="lia-avatar lia-loading-icon"><i class="ti ti-robot text-xs"></i></div><span class="text-xs font-semibold text-indigo-600 dark:text-indigo-400 tracking-wider uppercase animate-pulse">${escapeHtml(label)}</span></div>`;
   };
-  renderStage("Lecture du wiki");
+  renderStage(savMode ? "Je note" : "Lecture du wiki");
   host.scrollTop = host.scrollHeight;
 
   lastUserMessage = message;
@@ -892,7 +950,7 @@ async function submitChat(message) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "include",
-      body: JSON.stringify({ message, conversation_id: currentConversationId }),
+      body: JSON.stringify({ message, conversation_id: currentConversationId, sav: savMode }),
       signal: currentAbort.signal,
     });
   } catch (err) {
@@ -959,6 +1017,16 @@ async function submitChat(message) {
             page.innerHTML = `<i class="ti ti-file-text"></i><span>${quoi}</span>`;
             stepsEl.appendChild(page);
           }
+          host.scrollTop = host.scrollHeight;
+        } else if (data.fiche) {
+          SAV.panneau(document.getElementById("sav-panel"), data.fiche);
+        } else if (data.recapitulatif) {
+          // La carte est construite par le serveur depuis la fiche : on la dessine telle quelle.
+          if (!full) contentEl.innerHTML = "";
+          let zone = bubble.querySelector(".sav-zone");
+          if (!zone) { zone = document.createElement("div"); zone.className = "sav-zone"; bubble.appendChild(zone); }
+          zone.innerHTML = SAV.carte(data.recapitulatif, data.recapitulatif.statut !== "validee");
+          { const p = document.getElementById("sav-panel"); p.dataset.ouvert = "0"; SAV.rafraichir(p); }
           host.scrollTop = host.scrollHeight;
         } else if (data.reset) {
           // Le modèle a finalement appelé un outil : ce qu'il avait commencé à écrire n'était

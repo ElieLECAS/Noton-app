@@ -114,10 +114,15 @@
       <h1 class="text-base font-bold text-gray-900 dark:text-white truncate">LIA vocale</h1>
       <p class="hidden sm:block text-[11px] text-gray-500 dark:text-gray-400 truncate">Parlez, LIA cherche dans le wiki et vous répond de vive voix. Voix : Marie.</p>
     </div>
+    <button id="sav-toggle" onclick="basculerSav()" class="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl border border-amber-500/30 bg-amber-500/5 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 text-xs font-semibold active:scale-95 transition-all" title="Déclarer un SAV à voix haute : LIA remplit la fiche avec vous">
+      <i class="ti ti-tool"></i><span class="hidden sm:inline" id="sav-toggle-label">Mode SAV</span>
+    </button>
     <button onclick="nouvelleConversation()" class="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl border border-indigo-500/20 bg-indigo-500/5 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 text-xs font-semibold active:scale-95 transition-all" title="Repartir d'une conversation vide">
       <i class="ti ti-plus"></i><span class="hidden sm:inline">Nouvelle conversation</span>
     </button>
   </div>
+
+  <div id="sav-panel" data-sav-host class="hidden shrink-0 px-3 sm:px-6 pt-3"><div class="max-w-2xl mx-auto" id="sav-panel-in" data-sav-host></div></div>
 
   <!-- ===== La conversation, en haut, qui défile ===== -->
   <section id="transcription" class="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-4 sm:py-6">
@@ -184,6 +189,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
+<script src="/static/sav.js"></script>
 <script>
 /* ============================================================================
    État
@@ -191,6 +197,7 @@
 const ETATS = { REPOS: "repos", ECOUTE: "ecoute", TRAITEMENT: "traitement", PAROLE: "parole" };
 let etat = ETATS.REPOS;
 let conversationId = null;
+let savMode = false;   // le mode SAV : LIA remplit une fiche avec l'artisan, à voix haute
 let mainsLibres = false;
 let requeteEnCours = null;          // AbortController du tour en cours
 let tourCourant = null;             // le tour affiché et joué
@@ -535,6 +542,7 @@ function nouveauTour(questionInitiale) {
   racine.innerHTML = `
     <div class="question"><i class="ti ti-microphone"></i><span class="texte-question">${questionInitiale ? escapeHtml(questionInitiale) : "<span class='opacity-60'>Je transcris…</span>"}</span></div>
     <div class="reponse"></div>
+    <div class="sav-zone"></div>
     <div class="etat"><div class="lia-avatar lia-loading-icon" style="width:1.3rem;height:1.3rem;border-radius:.4rem"><i class="ti ti-robot" style="font-size:.7rem"></i></div><span class="etat-texte">Je lis la question…</span></div>
     <div class="sources hidden"></div>
     <div class="actions hidden"></div>`;
@@ -574,7 +582,7 @@ async function envoyerTour(corps, type) {
 
   let reponse;
   try {
-    reponse = await fetch(`/api/vocal/tour?conversation_id=${conversationId}`, {
+    reponse = await fetch(`/api/vocal/tour?conversation_id=${conversationId}${savMode ? "&sav=1" : ""}`, {
       method: "POST", headers: { "Content-Type": type }, body: corps, credentials: "include", signal,
     });
   } catch (err) {
@@ -605,11 +613,17 @@ async function envoyerTour(corps, type) {
         if (data.transcription) {
           tour.question = data.transcription.texte || "";
           tour.questionEl.textContent = tour.question || "(rien d'audible)";
-          if (tour.question) { setStatut("Je cherche dans le wiki…"); etatTour(tour, "Je cherche dans le wiki…"); }
+          if (tour.question) { const q = savMode ? "Je note…" : "Je cherche dans le wiki…"; setStatut(q); etatTour(tour, q, savMode ? "ti-pencil" : undefined); }
         } else if (data.etape) {
           const libelle = data.etape.outil === "chercher" ? "Je cherche : " : data.etape.outil === "lire" ? "Je lis : " : "Je vérifie : ";
           if (!tour.full) etatTour(tour, libelle + (data.etape.detail || ""));
           if (!tour.reponseAnnoncee) setStatut(libelle + (data.etape.detail || ""));
+        } else if (data.fiche) {
+          SAV.panneau(document.getElementById("sav-panel-in"), data.fiche);
+        } else if (data.recapitulatif) {
+          tour.racine.querySelector(".sav-zone").innerHTML = SAV.carte(data.recapitulatif, data.recapitulatif.statut !== "validee");
+          { const p = document.getElementById("sav-panel-in"); p.dataset.ouvert = "0"; SAV.rafraichir(p); }
+          defiler();
         } else if (data.thinking) {
           if (!reflechit && !tour.full) { reflechit = true; etatTour(tour, "Je réfléchis…", "ti-bulb"); if (!tour.reponseAnnoncee) setStatut("Je réfléchis…"); }
         } else if (data.reset) {
@@ -872,6 +886,47 @@ function basculerClavier() {
   document.getElementById("btn-clavier").classList.toggle("actif", !form.classList.contains("hidden"));
   if (!form.classList.contains("hidden")) document.getElementById("champ-texte").focus();
 }
+/* ---- Mode SAV ------------------------------------------------------------------ */
+function accueilSav() {
+  const a = document.getElementById("accueil");
+  if (!a) return;
+  a.querySelector("h2").textContent = savMode ? "Déclarez votre SAV à voix haute" : "Posez votre question à voix haute";
+  a.querySelector("p").textContent = savMode
+    ? "Racontez ce qui se passe, comme au téléphone. LIA remplit la fiche avec vous, vous demande ce qui manque, puis affiche le récapitulatif à valider."
+    : "LIA transcrit, lit les pages du wiki, puis répond en quelques phrases. Une pause d'une seconde termine la question.";
+  const ex = document.getElementById("exemples");
+  if (savMode) {
+    ex.innerHTML = "";
+    ["Une fenêtre de cuisine qui frotte en bas depuis la pose, chez M. Durand à Rouen.",
+     "Vitrage cassé à la livraison, j'ai fait des réserves sur le bordereau.",
+     "Une porte-fenêtre qui laisse passer l'eau quand il pleut fort.",
+     "Le volet roulant du salon ne répond plus."].forEach((q) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "exemple glass-card border border-black/5 dark:border-white/5 text-gray-700 dark:text-gray-200 hover:border-amber-400/60";
+      b.innerHTML = `<i class="ti ti-message-question text-amber-500 mr-1.5"></i>${escapeHtml(q)}`;
+      b.onclick = () => { assurerLecture(); envoyerTour(JSON.stringify({ texte: q }), "application/json"); };
+      ex.appendChild(b);
+    });
+  }
+}
+function basculerSav() {
+  savMode = !savMode;
+  nouvelleConversation();   // une déclaration = une conversation
+  const btn = document.getElementById("sav-toggle");
+  btn.style.cssText = savMode ? "background:#f59e0b;color:#fff;border-color:#f59e0b" : "";
+  document.getElementById("sav-toggle-label").textContent = savMode ? "Mode SAV actif" : "Mode SAV";
+  document.getElementById("sav-panel").classList.toggle("hidden", !savMode);
+  document.getElementById("sav-panel-in").innerHTML = "";
+  document.getElementById("statut").textContent = savMode ? "Mode SAV. Appuyez sur le micro et racontez le problème." : "Appuyez sur le micro et posez votre question.";
+  accueilSav();
+}
+function savValider() { assurerLecture(); envoyerTour(JSON.stringify({ texte: "Je valide." }), "application/json"); }
+function savCorriger() {
+  const form = document.getElementById("form-texte");
+  if (form.classList.contains("hidden")) basculerClavier();
+  const c = document.getElementById("champ-texte"); c.value = "Je voudrais corriger : "; c.focus();
+}
+
 function nouvelleConversation() {
   couperTour(false);
   if (etat === ETATS.ECOUTE) arreterEcoute(false);
@@ -879,6 +934,8 @@ function nouvelleConversation() {
   document.getElementById("tours").innerHTML = "";
   document.getElementById("tours").appendChild(accueilModele.content.firstElementChild.cloneNode(true));
   remplirExemples();
+  accueilSav();
+  document.getElementById("sav-panel-in").innerHTML = "";
   setStatut("Nouvelle conversation. Appuyez sur le micro et posez votre question.");
   setSousTitre("");
 }
